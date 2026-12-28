@@ -1,0 +1,108 @@
+# kick-it
+
+**You already said yes. Why is the coding agent asking again?**
+
+`kick-it` checks the conversation when the agent tries to stop. If the work is still open, it can ask the **same agent** to take the next authorized step before closing the turn. You don't have to set a goal, start a loop, or remember a command first.
+
+![One approval: the agent asks again, kick-it finds the original yes, and the agent writes and checks result.txt without another prompt.](docs/one-yes.svg)
+
+In the example above, a scripted model deliberately asks twice. In a real Pi session the extension requested one more turn, Pi ran its normal write and read tools, and the file contained the five requested bytes. **One yes, one write, zero idle timers.** The agent still chooses its actions. The extension cannot make a model competent or give it permissions it lacks.
+
+## How it works across harnesses
+
+![Pi's pre-settlement event, OMP's session stop event, and the Codex and Claude Code Stop hooks use the same local review. The host either continues or lets the turn end.](docs/harnesses.svg)
+
+| Host | When kick-it runs | What a continuation means |
+| --- | --- | --- |
+| [Pi](#pi) | `agent_before_settle` in the terminal UI | Pi makes another request in this session. Includes `/kick-it` status and bounded idle follow-up. |
+| [Oh My Pi (OMP)](#oh-my-pi-omp) | `session_stop` | OMP adds the reason to the next turn. One request per stop chain. |
+| [Codex CLI](#codex-cli) | `Stop` command hook | Codex interprets `decision: "block"` as **continue**, using the reason as a prompt. |
+| [Claude Code](#claude-code) | `Stop` command hook | Claude Code receives the same decision and reason before it stops. |
+
+Each host reads **its own session**. Codex and Claude Code can request one more turn per stop chain, not an idle wake. All four hosts share decision logic, not transcripts, task queues or permissions. Installing it for Codex does not teach Claude Code what you told Codex.
+
+### What counts as done?
+
+1. **Find the request.** Replay the available conversation, including earlier turns. Keep the original request, later promises, explicit stops and changes of direction separate. A side question isn't a cancellation.
+2. **Resolve the answer.** A simple “yes” to “Should I create result.txt containing \"ready\"?” refers to that proposal. Answering `2` to a numbered list selects the second action, not the whole list. A factual question isn't an offer.
+3. **Check the outcome.** For an exact request such as `Create result.txt containing "ready"`, compare the current file contents. For a recognized test command, match the tool call to its result and look for passing output. A reminder, an unrelated successful command and the word “done” aren't proof.
+4. **Continue or stand down.** If a next step remains, ask the host for another turn. A human stop takes precedence. A denial is not permission to retry the denied action. The extension never executes a command copied from a conversation.
+
+**The limits matter.** Request and promise detection uses English patterns, not a second model. It can miss an assignment or flag a finished one. The automatic checks cover narrow file requests and selected test runners, not arbitrary business outcomes. “The tests passed” doesn't establish that a release reached customers. An unverified item can stay on the list without triggering a retry.
+
+## Install
+
+For Pi, use the Git install below. For OMP, Codex CLI or Claude Code, clone once:
+
+```sh
+git clone https://github.com/panbergco/kick-it.git "$HOME/kick-it"
+```
+
+Review the source first. Use **one installation per host**. A continuation is a normal model turn and may use your subscription or incur the usual provider charges. No separate service, API key or database is required by kick-it.
+
+### Pi
+
+```sh
+pi install git:github.com/panbergco/kick-it
+```
+
+Start Pi, or run `/reload` in an existing session. Look for **`kick-it`** in the status bar. `/kick-it` shows the detected requests, promises, evidence and open work. To try it for one session without installing, use `pi -e git:github.com/panbergco/kick-it`.
+
+Pi walks the active branch through compactions and can read same-project parent sessions. A missing or unsafe parent pauses automatic continuation. The status is reconstructed from the session log. These optional commands record a human ruling on one item:
+
+```text
+/kick-it verified ID
+/kick-it cancelled ID
+/kick-it superseded ID
+```
+
+Two consecutive follow-ups without a new edit to a named target pause immediate retries. New edits can extend the run, up to eight immediate follow-ups. If work remains eligible, Pi can wake from idle after 1, 5, 15 and 60 minutes. This budget is shared across tasks; exhaustion does not mark anything done. Closing Pi stops its timers. Loading the session again rebuilds the review; kick-it never launches a new process to resurrect a closed agent.
+
+### Oh My Pi (OMP)
+
+Run OMP with the adapter (the examples here use a POSIX shell):
+
+```sh
+omp -e "$HOME/kick-it/omp.ts"
+```
+
+To load it every time, add the absolute path to `omp.ts` under `extensions:` in `~/.omp/agent/config.yml`. Keep the checkout together; `omp.ts` imports the shared engine. OMP uses its own active session branch. It does not install Pi's status command or timers.
+
+### Codex CLI
+
+Use **Node.js 22.18+** with native TypeScript support. From the checkout, print the configuration for your actual install path:
+
+```sh
+node "$HOME/kick-it/stop.mjs" codex --config
+```
+
+Merge the printed `hooks.Stop` entry into `~/.codex/hooks.json` (or `$CODEX_HOME/hooks.json`). For one trusted project use `.codex/hooks.json` instead. **Don't overwrite existing hooks.** Start Codex and review the new command under `/hooks`. It must show as active. The adapter recognizes both `item_completed` messages and older user/agent events in Codex rollout JSONL.
+
+### Claude Code
+
+Use the same checkout and Node version. Generate the Claude Code command:
+
+```sh
+node "$HOME/kick-it/stop.mjs" claude --config
+```
+
+Merge `hooks.Stop` into `~/.claude/settings.json` or the project's `.claude/settings.local.json`. Restart Claude Code and check `/hooks`. The adapter follows message parents, ignores sidechains and reads tool results separately from human messages.
+
+**Both command hooks:** the host supplies the transcript path and last assistant message. The hook prints a decision on stdout. Without a usable transcript, during a background task, or when `stop_hook_active` is already true, it allows the session to stop. There is no polling process. Move the checkout? Regenerate the command with the new path. To remove it, delete just that command from the host's settings.
+
+## Privacy and permissions
+
+The review runs locally. It reads session history and may read a small, explicitly named file under the working directory to verify an exact content request. Continuation notes refer to turn IDs rather than pasting old prompts. Pi's local status display can show excerpts. Your existing host still sends normal model context to its provider. Never treat this extension as an access-control system: keep your harness's approval policy and sandbox enabled.
+
+## Verify it
+
+```sh
+cd "$HOME/kick-it"
+npm test
+```
+
+No dependency install or provider login is needed for the test suite. The tests exercise all four interfaces, including the two JSON command hooks as subprocesses. The examples are synthetic. Integration checks used Pi 0.87.1, OMP 18.2.11, Codex CLI 0.155.1 and Claude Code 2.1.358 with local scripted responses, not paid inference.
+
+Source: [shared review and Pi](kick-it.ts) · [OMP adapter](omp.ts) · [Codex and Claude Code](stop.mjs) · [tests](test/kick-it.test.mjs)
+
+Host contracts: [Pi extensions](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/extensions.md) · [OMP extensions](https://github.com/can1357/oh-my-pi/blob/main/docs/extensions.md) · [Codex hooks](https://developers.openai.com/codex/hooks/) · [Claude Code hooks](https://docs.anthropic.com/en/docs/claude-code/hooks#stop)

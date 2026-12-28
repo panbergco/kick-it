@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="464" viewBox="0 0 1120 464" role="img" aria-labelledby="title desc">
+  <title id="title">Four local entry points, one decision rule</title>
+  <desc id="desc">Each harness supplies its own history. The shared audit checks the request, subsequent changes and evidence. Only the same harness can continue. A stop or a denial does not grant permission.</desc>
+  <style>text{font-family:'Liberation Sans',Arial,sans-serif;fill:#edf4ff;font-size:22px}.label{font-weight:bold;letter-spacing:2px;font-size:16px;fill:#abc3df}.mono{font-family:'Liberation Mono',monospace;font-size:18px;fill:#b8cce5}.mint{fill:#6ee7c4}.strong{font-weight:bold;font-size:25px}</style>
+  <rect width="1120" height="464" rx="22" fill="#0e1929"/>
+  <text class="label" x="40" y="51">HOST EVENT</text><text class="label" x="456" y="51">LOCAL REVIEW</text><text class="label" x="840" y="51">SAME SESSION</text>
+  <g fill="#192c41" stroke="#38526f"><rect x="38" y="82" width="330" height="67" rx="12"/><rect x="38" y="164" width="330" height="67" rx="12"/><rect x="38" y="246" width="330" height="67" rx="12"/><rect x="38" y="328" width="330" height="67" rx="12"/></g>
+  <text x="57" y="123">Pi</text><text class="mono" x="135" y="122">agent_before_settle</text>
+  <text x="57" y="205">OMP</text><text class="mono" x="135" y="204">session_stop</text>
+  <text x="57" y="287">Codex</text><text class="mono" x="260" y="286">Stop</text>
+  <text x="57" y="369">Claude Code</text><text class="mono" x="260" y="368">Stop</text>
+  <g fill="none" stroke="#7698bb" stroke-width="2"><path d="M368 115H406V361H368M368 197H406M368 279H406M406 238H449m-8-6 8 6-8 6"/><path d="M752 238H790V135H830m-8-6 8 6-8 6M790 238H830m-8-6 8 6-8 6M790 238V341H830m-8-6 8 6-8 6"/></g>
+  <rect x="456" y="95" width="296" height="285" rx="16" fill="#152f38" stroke="#3d8779"/>
+  <text x="483" y="142" class="strong mint">kick-it</text><path d="M482 163h240" stroke="#376263"/>
+  <text x="483" y="203">What was asked?</text><text x="483" y="248">What changed?</text><text x="483" y="293">What is proven?</text>
+  <text x="483" y="347" class="mono mint">audit(history)</text>
+  <g fill="#192c41"><rect x="840" y="90" width="242" height="90" rx="12"/><rect x="840" y="193" width="242" height="90" rx="12"/><rect x="840" y="296" width="242" height="90" rx="12"/></g>
+  <text x="860" y="126" class="label mint">UNFINISHED</text><text x="860" y="157">Ask host to continue</text>
+  <text x="860" y="229" class="label">VERIFIED</text><text x="860" y="260">Let the turn end</text>
+  <text x="860" y="332" class="label" style="fill:#ffcf78">STOP OR DENIAL</text><text x="860" y="363">Do not retry</text>
+  <text x="560" y="437" class="mono" text-anchor="middle">No shared server. No transfer of authority between agents.</text>
+</svg>

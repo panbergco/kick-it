@@ -1,0 +1,260 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import pi, { audit } from '../kick-it.ts';
+import omp from '../omp.ts';
+import { stop } from '../stop.mjs';
+
+const user = (id, content) => ({ id, type: 'message', message: { role: 'user', content } });
+const reply = (id, content) => ({
+  id,
+  type: 'message',
+  message: { role: 'assistant', stopReason: 'stop', content },
+});
+const question = user('q', 'Which change do you recommend?');
+const offer = reply('proposal', 'Should I create result.txt containing "ready"?');
+const answer = user('approval', 'yes');
+const repeat = reply('repeat', 'Please confirm again before I proceed.');
+const example = [question, offer, answer, repeat];
+const order = user('task', 'Fix the invoice export.');
+const unfinished = reply('r', 'The export is still broken.');
+const tool = (toolCallId, toolName, content, isError = false) => ({
+  id: toolCallId,
+  type: 'message',
+  message: { role: 'toolResult', toolName, toolCallId, content, isError },
+});
+function temp(t) {
+  const dir = mkdtempSync(join(tmpdir(), 'kick-it-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+function fixture(t, rows) {
+  const dir = temp(t),
+    path = join(dir, 'chat.jsonl');
+  writeFileSync(path, rows.map((r) => JSON.stringify(r)).join('\n') + '\n');
+  return {
+    hook_event_name: 'Stop',
+    session_id: 'session',
+    cwd: dir,
+    transcript_path: path,
+    last_assistant_message: repeat.message.content,
+    stop_hook_active: false,
+  };
+}
+function register(factory) {
+  const hooks = {};
+  factory({ on: (key, fn) => (hooks[key] = fn), registerCommand() {}, appendEntry() {} });
+  return hooks;
+}
+const ctx = (branch, cwd) => ({
+  cwd,
+  mode: 'tui',
+  ui: { setStatus() {} },
+  hasPendingMessages: () => false,
+  sessionManager: { getBranch: () => branch },
+});
+const clock = () => ({ entries: [], outcome: 'completed', context: { pendingMessages: [] } });
+
+test('one yes is bound to one proposal; current file bytes, not a claim, settle it', (t) => {
+  const dir = temp(t);
+  const check = () => audit(example, Date.now(), dir);
+  assert.equal(check().target.proposalId, 'proposal');
+  assert.equal(check().action, 'continue');
+  writeFileSync(join(dir, 'result.txt'), 'ready');
+  assert.equal(check().all[0].state, 'verified');
+  writeFileSync(join(dir, 'result.txt'), 'wrong');
+  assert.equal(check().action, 'continue');
+});
+test('one numbered choice excludes its sibling; factual or ambiguous yes is not an order', () => {
+  const options = reply('p', '1. Create one.txt containing "a"\n2. Create two.txt containing "b"');
+  assert.equal(audit([options, user('a', '2'), repeat]).target.ask, 'Create two.txt containing "b"');
+  for (const p of [options, reply('p', 'Is it Tuesday?'), reply('p', 'Should I build A or build B?')])
+    assert.equal(audit([p, answer, repeat]).action, undefined);
+});
+test('side questions, automation and compaction cannot erase an earlier request', () => {
+  const s = audit([
+    order,
+    unfinished,
+    { type: 'compaction' },
+    user('side', 'What time is it?'),
+    reply('now', 'Noon.'),
+    user('bot', '[Wakeup] cancel it'),
+  ]);
+  assert.equal(s.compactions, 1);
+  assert.equal(s.human, 2);
+  assert.equal(s.candidate.id, 'task');
+  assert.equal(s.action, undefined);
+});
+test('permission denial stays blocked; cancellation and handoff are not proof', () => {
+  const denied = audit([order, tool('a', 'bash', 'permission denied', true), repeat]);
+  assert.equal(denied.target.state, 'blocked');
+  assert.equal(denied.candidate, undefined);
+  const cancelled = audit([order, unfinished, user('end', 'Cancel it'), reply('a', 'Stopped.')]);
+  assert.equal(cancelled.all[0].state, 'cancelled');
+  assert.equal(cancelled.action, undefined);
+  const handed = audit([
+    order,
+    unfinished,
+    user('end', 'Another team will take over the invoice export'),
+    reply('a', 'Understood.'),
+  ]);
+  assert.equal(handed.target.parked, true);
+  assert.equal(handed.candidate, undefined);
+});
+test('only the requested test command and a passing result count', () => {
+  const run = (command, result) =>
+    audit([
+      user('a', 'Run `node --test`'),
+      {
+        id: 'call',
+        type: 'message',
+        message: {
+          role: 'assistant',
+          stopReason: 'toolUse',
+          content: [{ type: 'toolCall', id: 'c', name: 'bash', arguments: { command } }],
+        },
+      },
+      tool('c', 'bash', result),
+      reply('d', 'Done.'),
+    ]);
+  assert.equal(run('node --test', 'pass 3').all[0].state, 'verified');
+  assert.equal(run('node --test', 'skipping running files.').action, 'continue');
+  assert.equal(run('pwd', 'pass 3').action, 'continue');
+});
+test('Pi continues before idle even when a reminder exists and preserves other queued work', (t) => {
+  const h = register(pi).agent_before_settle;
+  const c = ctx(
+    [
+      order,
+      { type: 'custom', customType: 'wakeup_scheduled', data: { id: 'a', fireAtMs: Date.now() + 60000 } },
+      unfinished,
+    ],
+    temp(t),
+  );
+  const result = h(clock(), c);
+  assert.equal(result.continue, true);
+  assert.equal(result.entries[0].details.id, 'task');
+  for (const change of [
+    { outcome: 'aborted' },
+    { outcome: 'error' },
+    { continue: true },
+    { context: { pendingMessages: [order] } },
+  ])
+    assert.equal(h({ ...clock(), ...change }, c), undefined);
+});
+test('Pi stops immediate retries on empty turns, and wakes once from idle without a prompt', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const log = [order, unfinished],
+    hooks = {};
+  const c = ctx(log, temp(t));
+  c.isIdle = () => true;
+  pi({
+    on: (k, fn) => (hooks[k] = fn),
+    registerCommand() {},
+    sendMessage: (m, o) => {
+      assert(o.triggerTurn);
+      log.push(m);
+    },
+  });
+  for (let i = 0; i < 2; i++) {
+    const r = hooks.agent_before_settle(clock(), c);
+    assert(r.continue);
+    log.push(...r.entries, unfinished);
+  }
+  const r = hooks.agent_before_settle(clock(), c);
+  assert.equal(r.continue, false);
+  log.push(...r.entries);
+  hooks.agent_settled({}, c);
+  t.mock.timers.tick(60000);
+  assert.equal(log.at(-1).details.kind, 'wake');
+  hooks.session_shutdown();
+});
+test('OMP requests one continuation and honors an abort or existing continuation', (t) => {
+  const h = register(omp).session_stop,
+    c = ctx(example, temp(t));
+  const e = { last_assistant_message: repeat.message, signal: { aborted: false }, stop_hook_active: false };
+  assert.equal(h(e, c).continue, true);
+  assert.equal(h({ ...e, stop_hook_active: true }, c), undefined);
+  assert.equal(h({ ...e, signal: { aborted: true } }, c), undefined);
+});
+const claudeRows = example.map((e, i) => ({
+  type: e.message.role,
+  uuid: e.id,
+  parentUuid: example[i - 1]?.id ?? null,
+  sessionId: 'session',
+  message: e.message,
+}));
+const codexRows = example.map(({ message: m }) => ({
+  type: 'event_msg',
+  payload: {
+    type: 'item_completed',
+    item: {
+      type: m.role === 'user' ? 'UserMessage' : 'AgentMessage',
+      content: [{ type: m.role === 'user' ? 'text' : 'Text', text: m.content }],
+    },
+  },
+}));
+for (const [host, rows] of [
+  ['claude', claudeRows],
+  ['codex', codexRows],
+]) {
+  test(`${host}: executable Stop hook picks up a lagging transcript and blocks exactly once`, (t) => {
+    const data = fixture(t, rows.slice(0, -1));
+    const invoke = (input) => {
+      const run = spawnSync(process.execPath, [fileURLToPath(new URL('../stop.mjs', import.meta.url)), host], {
+        input: JSON.stringify(input),
+        encoding: 'utf8',
+      });
+      assert.equal(run.status, 0);
+      assert.equal(run.stderr, '');
+      return JSON.parse(run.stdout);
+    };
+    const action = invoke(data);
+    assert.equal(action.decision, 'block');
+    assert.match(action.reason, /selected the action/);
+    assert.doesNotMatch(action.reason, /result\.txt/);
+    assert.deepEqual(invoke({ ...data, stop_hook_active: true }), {});
+    writeFileSync(join(data.cwd, 'result.txt'), 'ready');
+    assert.deepEqual(invoke(data), {});
+  });
+  test(`${host}: no transcript, side agent, or background work never starts another request`, async (t) => {
+    const data = fixture(t, rows);
+    for (const overrides of [
+      { transcript_path: null },
+      { agent_id: 'child' },
+      { background_tasks: [{}] },
+      { hook_event_name: 'SubagentStop' },
+    ])
+      assert.deepEqual(await stop(host, { ...data, ...overrides }), {});
+  });
+}
+test('Codex legacy events and Claude tool results distinguish a command from permission denial', async (t) => {
+  const old = fixture(t, [
+    { type: 'event_msg', payload: { type: 'user_message', message: order.message.content } },
+  ]);
+  assert.equal((await stop('codex', old)).decision, 'block');
+  const denied = fixture(t, [
+    ...claudeRows.slice(0, 3),
+    {
+      uuid: 'call',
+      parentUuid: 'approval',
+      message: {
+        role: 'assistant',
+        content: [{ type: 'tool_use', name: 'Bash', id: 'tool', input: { command: 'pwd' } }],
+      },
+    },
+    {
+      uuid: 'result',
+      parentUuid: 'call',
+      message: {
+        role: 'user',
+        content: [{ type: 'tool_result', tool_use_id: 'tool', is_error: true, content: 'permission denied' }],
+      },
+    },
+  ]);
+  assert.deepEqual(await stop('claude', denied), {});
+});
