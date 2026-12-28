@@ -62,6 +62,18 @@ This installs the controls, not an always-on assistant. For an existing install,
 
 Send the phrase as a message by itself. The switch runs locally without a model call. New sessions and forks start **off**. Reloading or resuming the same session remembers your choice. Enabling does not automatically restart older assignments. Turning it off does not interrupt a running response or erase earlier conversation. The Pi switch does not change OMP, Codex or Claude Code; those integrations run when you explicitly configure them.
 
+**What you see after each reply.** While enabled, Pi prints a local two-line report below the answer, even when nothing needs doing. It explains the decision, the number of outstanding requests, and whether another attempt is immediate, scheduled or not planned. For example:
+
+```text
+kick-it · CONTINUING · 460aaef7 · asked for confirmation again
+1 outstanding · attempt 1 now
+
+kick-it · VERIFIED · 460aaef7 · current file matches requested bytes
+0 outstanding · no wake scheduled
+```
+
+`NO TASK` means no active assignment was detected on this turn. `UNVERIFIED` means there isn't enough evidence to call it done. `STALLED` shows when another check is scheduled, if any. Tool rounds update the footer while the agent works. These reports are terminal feedback, not model messages. They don't request extra turns or include the text of a prompt or tool result. Use `/kick-it` for the request behind an ID.
+
 Pi walks the active branch through compactions and can read same-project parent sessions. A missing or unsafe parent pauses automatic continuation. The status is reconstructed from the session log. These optional commands record a human ruling on one item:
 
 ```text

@@ -120,6 +120,81 @@ test('Pi defaults off even after an old load; only an explicit interactive reque
   assert.equal(h.agent_before_settle(clock(), c), undefined);
 });
 
+test('Pi reports each reply once, independently of the footer, without another model message', async (t) => {
+  const log = [],
+    h = register(pi, log),
+    c = ctx(log, temp(t)),
+    reports = [];
+  c.ui.notify = (text) => reports.push(text);
+  const finish = () => {
+    const result = h.agent_before_settle(clock(), c);
+    if (result) log.push(...result.entries);
+    if (!result?.continue) h.agent_settled({}, c);
+    return result;
+  };
+  log.push(question, offer);
+  finish();
+  assert.deepEqual(reports, []);
+  await h['kick-it']('on', c);
+  reports.length = 0;
+  log.push(user('side', 'What is 2+2?'), reply('sum', 'Four.'));
+  assert.equal(finish(), undefined);
+  assert.match(reports[0], /NO TASK.*\n0 outstanding.*no wake/i);
+  log.push(user('save', 'Create result.txt containing "ready"'), repeat);
+  assert.equal(finish().continue, true);
+  assert.match(reports[1], /CONTINUING.*save.*confirmation.*\n1 outstanding.*attempt 1/i);
+  writeFileSync(join(c.cwd, 'result.txt'), 'ready');
+  log.push(tool('w', 'write', 'saved'), reply('ok', 'Done.'));
+  assert.equal(finish(), undefined);
+  assert.match(reports[2], /VERIFIED.*save.*file matches.*\n0 outstanding.*no wake/i);
+  log.push(
+    user('lookup', 'Fix the password screen'),
+    tool('look', 'bash', 'sensitive tool response'),
+    reply('claim', 'Done.'),
+  );
+  assert.equal(finish(), undefined);
+  assert.match(reports[3], /UNVERIFIED.*lookup.*\n1 outstanding/i);
+  log.push(user('refused', 'Run the export'), tool('d', 'bash', 'permission denied', true), repeat);
+  assert.equal(finish().continue, false);
+  assert.match(reports[4], /BLOCKED.*refused.*denied/i);
+  log.push(user('halt', 'Stop'), reply('ack', 'Stopped.'));
+  finish();
+  assert.match(reports[5], /PAUSED.*\n0 outstanding.*no wake/i);
+  assert.equal(reports.length, 6);
+  assert.doesNotMatch(reports.join(' '), /password|sensitive tool response/);
+  assert.equal(log.filter((e) => e.details?.kind === 'kick').length, 1);
+  await h['kick-it']('off', c);
+  reports.length = 0;
+  finish();
+  assert.deepEqual(reports, []);
+});
+
+test('tool rounds update the enabled footer; missing history pauses follow-up but still reports', async (t) => {
+  const log = [],
+    h = register(pi, log),
+    c = ctx(log, temp(t)),
+    reports = [];
+  let footer;
+  c.ui.setStatus = (_, value) => {
+    footer = value;
+  };
+  c.ui.notify = (text) => reports.push(text);
+  const round = { turnIndex: 0, toolResults: [{ isError: false }, { isError: true }] };
+  h.turn_end(round, c);
+  assert.equal(footer, undefined);
+  c.sessionManager.getHeader = () => ({ parentSession: join(c.cwd, 'missing.jsonl') });
+  await h['kick-it']('on', c);
+  reports.length = 0;
+  h.turn_end(round, c);
+  assert.match(footer, /turn 1.*2 tool results.*1 failed/i);
+  assert.deepEqual(reports, []);
+  log.push(order, unfinished);
+  assert.equal(h.agent_before_settle(clock(), c), undefined);
+  h.agent_settled({}, c);
+  assert.equal(reports.length, 1);
+  assert.match(reports[0], /PAUSED.*missing session history\n1 outstanding.*no wake/);
+});
+
 test('turning off cancels a scheduled Pi wake without sending a provider turn', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const log = [],
@@ -269,10 +344,14 @@ test('Pi stops immediate retries on empty turns, and wakes once from idle withou
     assert(r.continue);
     log.push(...r.entries, unfinished);
   }
+  const reports = [];
+  c.ui.notify = (text) => reports.push(text);
   const r = hooks.agent_before_settle(clock(), c);
   assert.equal(r.continue, false);
   log.push(...r.entries);
   hooks.agent_settled({}, c);
+  assert.equal(reports.length, 1);
+  assert.match(reports[0], /STALLED.*2.*\n1 outstanding.*wake.*task.*1 min/i);
   t.mock.timers.tick(60000);
   assert.equal(log.at(-1).details.kind, 'wake');
   hooks.session_shutdown();

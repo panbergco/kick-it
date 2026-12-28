@@ -23,6 +23,7 @@ type Work = {
   failed: Set<string>;
   denied: boolean;
   pending: boolean;
+  reason?: string;
   kicks: number;
   dry: number;
   wakes: number;
@@ -377,13 +378,20 @@ export function audit(entries: SessionEntry[], now = Date.now(), cwd = process.c
         (!current.kicks ||
           current.promises.size > 0 ||
           /^(?:done|fixed|finished|completed|all done)[.! ]*$/i.test(reply));
-      current.pending =
-        !!promised ||
-        unfinished.test(reply) ||
-        current.failed.size > 0 ||
-        unsupported ||
-        asksAgain.test(reply) ||
-        !!requestedTest(current.ask);
+      current.reason = current.failed.size
+        ? 'a check failed'
+        : asksAgain.test(reply)
+          ? 'asked for confirmation again'
+          : requestedTest(current.ask)
+            ? 'requested test has no passing result'
+            : unfinished.test(reply)
+              ? 'reply reports unfinished work'
+              : promised
+                ? 'commitment still open'
+                : unsupported
+                  ? 'no supporting tool result'
+                  : undefined;
+      current.pending = !!current.reason;
       current.state =
         current.denied && (blocked || current.failed.size > 0 || current.kicks > 0)
           ? 'blocked'
@@ -479,6 +487,7 @@ export function audit(entries: SessionEntry[], now = Date.now(), cwd = process.c
     compactions,
     all,
     outstanding,
+    current,
     target,
     candidate,
     automaticWakes,
@@ -516,7 +525,8 @@ function note(w: Work, kind: 'kick' | 'wake' | 'notice') {
     type: 'custom_message' as const,
     customType: tag,
     details: { id: w.id, kind, proposalId: w.proposalId },
-    display: true,
+    // The local report explains kicks and stops. Only an idle wake needs its own banner.
+    display: kind === 'wake',
     content:
       kind === 'notice'
         ? `${tag} · OPEN · ${w.state === 'blocked' ? 'BLOCKED' : 'STALLED'} · ${w.id}. See /${tag}.`
@@ -549,12 +559,29 @@ export default function kickIt(pi: ExtensionAPI) {
     );
     return s;
   }
-  function arm(ctx: ExtensionContext) {
+  function report(ctx: ExtensionContext, s: ReturnType<typeof audit>, next: string | { attempt: number }) {
+    // Never echo a prompt, file content, or tool output in automatic feedback.
+    const w = s.current;
+    const count = s.outstanding.filter((job) => !job.parked).length;
+    let result: string;
+    if (incomplete) result = 'PAUSED · missing session history';
+    else if (s.paused || !s.ended) result = 'PAUSED · stopped or interrupted';
+    else if (!w || w.parked) result = 'NO TASK · no active request this turn';
+    else if (w.state === 'verified') result = `VERIFIED · ${w.id} · ${w.proof}`;
+    else if (w.state === 'blocked') result = `BLOCKED · ${w.id} · permission denied`;
+    else if (s.action === 'stalled')
+      result = `STALLED · ${w.id} · ${w.kicks} follow-ups · ${w.reason ?? 'proof missing'}`;
+    else if (typeof next !== 'string' && w.denied) result = `RESTRICTED · ${w.id} · denied step excluded`;
+    else if (typeof next !== 'string')
+      result = `CONTINUING · ${w.id} · ${w.reason ?? 'requested file not verified'}`;
+    else result = `UNVERIFIED · ${w.id} · ${w.proof ?? w.reason ?? 'outcome not confirmed'}`;
+    const plan = typeof next === 'string' ? next : `attempt ${next.attempt} now`;
+    ctx.ui.notify(`${tag} · ${result}\n${count} outstanding · ${plan}`, 'info');
+  }
+  function arm(ctx: ExtensionContext, s: ReturnType<typeof audit>) {
     clear();
-    if (!enabled || ctx.mode !== 'tui' || incomplete) return;
-    const s = status(ctx),
-      w = s.candidate;
-    if (!s.ended || s.paused || !w) return;
+    const w = s.candidate;
+    if (incomplete || !s.ended || s.paused || !w) return;
     const delay = backoff[s.automaticWakes] * 1000;
     timer = setTimeout(() => {
       try {
@@ -562,7 +589,7 @@ export default function kickIt(pi: ExtensionAPI) {
         const next = status(ctx);
         if (!ctx.isIdle() || ctx.hasPendingMessages() || next.paused || !next.ended) return;
         if (next.candidate?.id !== w.id) {
-          arm(ctx);
+          arm(ctx, next);
           return;
         }
         pi.sendMessage(note(w, 'wake'), { triggerTurn: true, deliverAs: 'followUp' });
@@ -571,6 +598,7 @@ export default function kickIt(pi: ExtensionAPI) {
       }
     }, delay);
     timer.unref?.();
+    return `wake ${w.id} in ${delay / 60000} min`;
   }
   function reset() {
     clear();
@@ -588,7 +616,7 @@ export default function kickIt(pi: ExtensionAPI) {
     } catch {
       ctx.ui.notify(`${tag}: parent unavailable. Automatic continuation paused.`, 'warning');
     }
-    arm(ctx);
+    if (enabled) arm(ctx, status(ctx));
   }
   async function toggle(on: boolean, ctx: ExtensionContext) {
     if (ctx.mode !== 'tui') return;
@@ -634,7 +662,20 @@ export default function kickIt(pi: ExtensionAPI) {
   });
   pi.on('session_shutdown', reset);
   pi.on('agent_start', clear);
-  pi.on('agent_settled', (_, ctx) => arm(ctx));
+  pi.on('turn_end', (event, ctx) => {
+    if (!enabled || ctx.mode !== 'tui' || !event.toolResults.length) return;
+    const failed = event.toolResults.filter((r) => r.isError).length;
+    ctx.ui.setStatus(
+      tag,
+      `${tag} · turn ${event.turnIndex + 1} · ${event.toolResults.length} tool results · ${failed} failed`,
+    );
+  });
+  pi.on('agent_settled', (_, ctx) => {
+    if (!enabled || ctx.mode !== 'tui') return;
+    const s = status(ctx);
+    const wake = arm(ctx, s);
+    report(ctx, s, wake ?? (s.automaticWakes >= backoff.length ? 'no wake · limit reached' : 'no wake scheduled'));
+  });
   pi.on('agent_before_settle', (e, ctx) => {
     if (
       !enabled ||
@@ -646,9 +687,11 @@ export default function kickIt(pi: ExtensionAPI) {
       ctx.signal?.aborted
     )
       return;
-    const { target, action } = status(ctx);
+    const s = status(ctx);
+    const { target, action } = s;
     if (!target || !action) return;
     const again = action === 'continue' || action === 'restricted';
+    if (again) report(ctx, s, { attempt: target.kicks + 1 });
     if (!again && target.notice) return;
     return { entries: [...e.entries, note(target, again ? 'kick' : 'notice')], continue: again };
   });
@@ -669,7 +712,7 @@ export default function kickIt(pi: ExtensionAPI) {
           return ctx.ui.notify('Use /kick-it [on|off] or /kick-it verified|cancelled|superseded ID', 'warning');
         pi.appendEntry(tag, { id, state });
         s = status(ctx);
-        arm(ctx);
+        arm(ctx, s);
       }
       const lines = s.all.map(
         (w) =>
