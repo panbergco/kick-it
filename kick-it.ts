@@ -210,11 +210,17 @@ export function audit(entries: SessionEntry[], now = Date.now(), cwd = process.c
       continue;
     }
     if (e.type === 'custom') {
-      const data = e.data as { id?: string; all?: boolean; fireAtMs?: number; state?: State };
+      const data = e.data as { id?: string; all?: boolean; fireAtMs?: number; state?: State; event?: string };
       if (e.customType === 'wakeup_scheduled' && data?.id) timers.set(data.id, Number(data.fireAtMs));
       if (/^wakeup_(?:cancelled|fired|delivery_failed)$/.test(e.customType)) {
         if (data?.all) timers.clear();
         else if (data?.id) timers.delete(data.id);
+      }
+      // Keep history for review, but turning on is not a request to retry old jobs.
+      if (e.customType === tag && data?.event === 'mode') {
+        for (const w of jobs.values()) w.parked = true;
+        current = undefined;
+        automaticWakes = 0;
       }
       if (e.customType === tag && data?.id && data.state) {
         const w = jobs.get(data.id);
@@ -519,6 +525,7 @@ function note(w: Work, kind: 'kick' | 'wake' | 'notice') {
 }
 
 export default function kickIt(pi: ExtensionAPI) {
+  let enabled = false;
   let prior: SessionEntry[] = [],
     timer: ReturnType<typeof setTimeout> | undefined,
     incomplete = false;
@@ -528,7 +535,7 @@ export default function kickIt(pi: ExtensionAPI) {
   };
   function status(ctx: ExtensionContext) {
     const s = audit([...prior, ...ctx.sessionManager.getBranch()], Date.now(), ctx.cwd);
-    const count = (state: State) => s.all.filter((w) => w.state === state).length;
+    const count = (state: State) => s.all.filter((w) => !w.parked && w.state === state).length;
     const state = incomplete
       ? ' · history gap'
       : s.paused
@@ -544,13 +551,14 @@ export default function kickIt(pi: ExtensionAPI) {
   }
   function arm(ctx: ExtensionContext) {
     clear();
-    if (ctx.mode !== 'tui' || incomplete) return;
+    if (!enabled || ctx.mode !== 'tui' || incomplete) return;
     const s = status(ctx),
       w = s.candidate;
     if (!s.ended || s.paused || !w) return;
     const delay = backoff[s.automaticWakes] * 1000;
     timer = setTimeout(() => {
       try {
+        if (!enabled) return;
         const next = status(ctx);
         if (!ctx.isIdle() || ctx.hasPendingMessages() || next.paused || !next.ended) return;
         if (next.candidate?.id !== w.id) {
@@ -564,29 +572,72 @@ export default function kickIt(pi: ExtensionAPI) {
     }, delay);
     timer.unref?.();
   }
-  pi.on('before_agent_start', (event, ctx) => {
-    if (ctx.mode === 'tui' && !event.prompt.includes(guidance)) event.systemPromptOptions.sections[tag] = guidance;
-  });
-  pi.on('session_start', async (event, ctx) => {
+  function reset() {
     clear();
+    enabled = false;
     prior = [];
     incomplete = false;
-    if (ctx.mode !== 'tui') return;
+  }
+  async function activate(ctx: ExtensionContext) {
     const sm = ctx.sessionManager;
+    enabled = true;
+    incomplete = true;
     try {
       prior = await ancestors(sm.getHeader(), sm.getBranch(), sm.getSessionDir());
+      incomplete = false;
     } catch {
-      incomplete = true;
       ctx.ui.notify(`${tag}: parent unavailable. Automatic continuation paused.`, 'warning');
     }
-    pi.appendEntry(tag, { event: 'loaded', reason: event.reason, completeHistory: !incomplete });
     arm(ctx);
+  }
+  async function toggle(on: boolean, ctx: ExtensionContext) {
+    if (ctx.mode !== 'tui') return;
+    if (enabled !== on) {
+      pi.appendEntry(tag, { event: 'mode', session: ctx.sessionManager.getSessionId(), enabled: on });
+      if (on) await activate(ctx);
+      else {
+        reset();
+        ctx.ui.setStatus(tag, undefined);
+      }
+    }
+    ctx.ui.notify(`${tag}: ${enabled ? 'on' : 'off'} for this session.`, 'info');
+  }
+  pi.on('session_start', async (_, ctx) => {
+    reset();
+    if (ctx.mode !== 'tui') return;
+    const sm = ctx.sessionManager;
+    // A fork can copy the source transcript, but must not inherit its consent.
+    const entries = sm.getEntries();
+    for (let i = entries.length - 1; i >= 0; i--) {
+      const entry = entries[i];
+      if (entry.type !== 'custom' || entry.customType !== tag) continue;
+      const mode = entry.data as { event?: string; session?: string; enabled?: boolean };
+      if (mode?.event !== 'mode' || mode.session !== sm.getSessionId()) continue;
+      if (mode.enabled === true) await activate(ctx);
+      break;
+    }
   });
-  pi.on('session_shutdown', clear);
+  pi.on('input', async (event, ctx) => {
+    if (ctx.mode !== 'tui' || event.source !== 'interactive' || event.images?.length) return;
+    const request = event.text
+      .trim()
+      .match(
+        /^(?:please +)?(activate|enable|deactivate|disable) +kick[- ]it(?: +(?:in|for) this session)?[.!]?$/i,
+      );
+    if (!request) return;
+    await toggle(/^(activate|enable)$/i.test(request[1]), ctx);
+    return { action: 'handled' };
+  });
+  pi.on('before_agent_start', (event, ctx) => {
+    if (enabled && ctx.mode === 'tui' && !event.prompt.includes(guidance))
+      event.systemPromptOptions.sections[tag] = guidance;
+  });
+  pi.on('session_shutdown', reset);
   pi.on('agent_start', clear);
   pi.on('agent_settled', (_, ctx) => arm(ctx));
   pi.on('agent_before_settle', (e, ctx) => {
     if (
+      !enabled ||
       incomplete ||
       ctx.mode !== 'tui' ||
       e.outcome !== 'completed' ||
@@ -602,8 +653,11 @@ export default function kickIt(pi: ExtensionAPI) {
     return { entries: [...e.entries, note(target, again ? 'kick' : 'notice')], continue: again };
   });
   pi.registerCommand(tag, {
-    description: `${tag}: session commitments, evidence and gaps. Optional: verified|cancelled|superseded ID`,
+    description: `${tag} [on|off]: control this session only. Show commitments or mark verified|cancelled|superseded ID`,
     handler: async (args, ctx) => {
+      const mode = args.trim().toLowerCase();
+      if (mode === 'on' || mode === 'off') return toggle(mode === 'on', ctx);
+      if (!enabled) return ctx.ui.notify(`${tag}: off. Use /${tag} on or say “activate kick it”.`, 'info');
       let s = status(ctx);
       if (args.trim()) {
         const [state, id, ...rest] = args.trim().split(/\s+/);
@@ -612,7 +666,7 @@ export default function kickIt(pi: ExtensionAPI) {
           rest.length ||
           !s.outstanding.some((w) => w.id === id)
         )
-          return ctx.ui.notify('Use /kick-it [verified|cancelled|superseded ID]', 'warning');
+          return ctx.ui.notify('Use /kick-it [on|off] or /kick-it verified|cancelled|superseded ID', 'warning');
         pi.appendEntry(tag, { id, state });
         s = status(ctx);
         arm(ctx);
@@ -623,7 +677,7 @@ export default function kickIt(pi: ExtensionAPI) {
       );
       ctx.ui.notify(
         [
-          `${tag} · ${s.human} human turns · ${s.compactions} compactions · ${s.outstanding.length} outstanding`,
+          `${tag}: on · ${s.human} human turns · ${s.compactions} compactions · ${s.outstanding.filter((w) => !w.parked).length} outstanding · ${s.outstanding.filter((w) => w.parked).length} parked`,
           ...lines,
         ].join('\n'),
         'info',

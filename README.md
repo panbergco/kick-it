@@ -2,7 +2,7 @@
 
 **You already said yes. Why is the coding agent asking again?**
 
-Ask for the work once. The **skill** loads before the agent answers. The **stop check** looks for unfinished work and can send the same agent back to execute the next authorized step. You don't have to say “kick it”, set a goal or start a loop.
+**Pi starts off.** Say `activate kick it` or use `/kick-it on` in the session you want. Then ask for the work once. The **skill** loads before the agent answers. The **stop check** looks for unfinished work and can send the same agent back to execute the next authorized step.
 
 ![One approval: the agent asks again, kick-it finds the original yes, and the agent writes and checks result.txt without another prompt.](docs/one-yes.svg)
 
@@ -12,7 +12,7 @@ In the example above, a scripted model deliberately asks twice. In a real Pi ses
 
 [SKILL.md](skills/kick-it/SKILL.md) tells the agent to recover the agreed scope, do the work and check the result. A skill installed by itself depends on the model choosing to read it. It cannot run after the model stops.
 
-The integrations below supply that same short text automatically on input. Pi and OMP use `before_agent_start`; Codex and Claude Code use `UserPromptSubmit`. A separate event checks the attempted stop. A question is still a question, and a stop is still a stop. The skill grants no permissions.
+When enabled, the integrations below supply that same short text automatically on input. Pi and OMP use `before_agent_start`; Codex and Claude Code use `UserPromptSubmit`. A separate event checks the attempted stop. A question is still a question, and a stop is still a stop. The skill grants no permissions.
 
 ## How it works across harnesses
 
@@ -52,7 +52,15 @@ Review the source first. Use **one installation per host**. A continuation is a 
 pi install git:github.com/panbergco/kick-it
 ```
 
-This installs the skill **and** the extension. For an existing install, run `pi update git:github.com/panbergco/kick-it`. Start Pi, or run `/reload` in an existing session. Look for **`kick-it`** in the status bar. `/kick-it` shows the detected requests, promises, evidence and open work. It isn't an on switch. To try it for one session without installing, use `pi -e git:github.com/panbergco/kick-it`.
+This installs the controls, not an always-on assistant. For an existing install, run `pi update git:github.com/panbergco/kick-it`. Start Pi, or run `/reload` in an existing session to replace the old code.
+
+| In the Pi terminal | Effect |
+| --- | --- |
+| `/kick-it on` or `activate kick it` | Enable the skill and checks for this session. |
+| `/kick-it` | Show whether it is on and, if enabled, the review. |
+| `/kick-it off` or `deactivate kick it` | Cancel the pending timer and stop adding guidance or requesting turns. |
+
+Send the phrase as a message by itself. The switch runs locally without a model call. New sessions and forks start **off**. Reloading or resuming the same session remembers your choice. Enabling does not automatically restart older assignments. Turning it off does not interrupt a running response or erase earlier conversation. The Pi switch does not change OMP, Codex or Claude Code; those integrations run when you explicitly configure them.
 
 Pi walks the active branch through compactions and can read same-project parent sessions. A missing or unsafe parent pauses automatic continuation. The status is reconstructed from the session log. These optional commands record a human ruling on one item:
 

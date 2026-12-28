@@ -1,6 +1,7 @@
 ---
 name: kick-it
-description: Follow through on work the user requests or approves. Use on the first request, when resuming earlier commitments, and before stopping with work still open. No activation phrase is needed.
+description: Follow through on authorized work in a session where the user enabled kick-it.
+disable-model-invocation: true
 ---
 
 # kick-it

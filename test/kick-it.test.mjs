@@ -45,21 +45,97 @@ function fixture(t, rows) {
     stop_hook_active: false,
   };
 }
-function register(factory) {
+function register(factory, log = []) {
   const hooks = {};
-  factory({ on: (key, fn) => (hooks[key] = fn), registerCommand() {}, appendEntry() {} });
+  factory({
+    on: (key, fn) => (hooks[key] = fn),
+    registerCommand: (key, spec) => (hooks[key] = spec.handler),
+    appendEntry: (customType, data) => log.push({ type: 'custom', customType, data }),
+    sendMessage: (m, o) => {
+      assert(o.triggerTurn);
+      log.push(m);
+    },
+  });
   return hooks;
 }
 const ctx = (branch, cwd) => ({
   cwd,
   mode: 'tui',
-  ui: { setStatus() {} },
+  ui: { setStatus() {}, notify() {} },
   hasPendingMessages: () => false,
-  sessionManager: { getBranch: () => branch },
+  isIdle: () => true,
+  sessionManager: {
+    getBranch: () => branch,
+    getEntries: () => branch,
+    getSessionId: () => 'main',
+    getHeader: () => null,
+    getSessionDir: () => cwd,
+  },
 });
 const clock = () => ({ entries: [], outcome: 'completed', context: { pendingMessages: [] } });
 
-test('a normal request loads the portable skill once, without replacing host instructions', () => {
+test('Pi defaults off even after an old load; only an explicit interactive request turns it on', async (t) => {
+  const log = [order, unfinished, { type: 'custom', customType: 'kick-it', data: { event: 'loaded' } }];
+  const h = register(pi, log),
+    c = ctx(log, temp(t));
+  let chip;
+  c.ui.setStatus = (_, value) => {
+    chip = value;
+  };
+  const prompt = () => {
+    const e = { prompt: 'Fix it', systemPromptOptions: { sections: {} } };
+    h.before_agent_start(e, c);
+    return e.systemPromptOptions.sections['kick-it'];
+  };
+  await h.session_start({ reason: 'reload' }, c);
+  assert.equal(prompt(), undefined);
+  assert.equal(h.agent_before_settle(clock(), c), undefined);
+  await h['kick-it']('', c);
+  assert.equal(log.length, 3);
+  for (const e of [
+    { source: 'extension', text: 'activate kick it' },
+    { source: 'rpc', text: 'activate kick it' },
+    { source: 'interactive', text: 'Can you explain how to activate kick it?' },
+    { source: 'interactive', text: 'do not activate kick it' },
+  ])
+    assert.notEqual((await h.input(e, c))?.action, 'handled');
+  assert.equal(prompt(), undefined);
+  assert.equal((await h.input({ source: 'interactive', text: 'Please activate kick it.' }, c)).action, 'handled');
+  assert.match(prompt(), /same work/);
+  assert.equal(h.agent_before_settle(clock(), c), undefined, 'do not reissue a stale order on activation');
+  assert.match(chip, /0 open/);
+  log.push(user('new', 'Fix the login form.'), unfinished);
+  assert.equal(h.agent_before_settle(clock(), c).entries[0].details.id, 'new');
+  await h.session_start({ reason: 'reload' }, c);
+  assert.match(prompt(), /same work/);
+  const other = ctx([...log], c.cwd);
+  other.sessionManager.getSessionId = () => 'fork';
+  await h.session_start({ reason: 'fork' }, other);
+  assert.equal(h.agent_before_settle(clock(), other), undefined);
+  await h.session_start({ reason: 'resume' }, c);
+  await h['kick-it']('off', c);
+  assert.equal(chip, undefined);
+  await h.session_start({ reason: 'reload' }, c);
+  assert.equal(prompt(), undefined);
+  assert.equal(h.agent_before_settle(clock(), c), undefined);
+});
+
+test('turning off cancels a scheduled Pi wake without sending a provider turn', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const log = [],
+    h = register(pi, log),
+    c = ctx(log, temp(t));
+  await h['kick-it']('on', c);
+  log.push(order, unfinished);
+  h.agent_settled({}, c);
+  assert.equal((await h.input({ source: 'interactive', text: 'deactivate kick-it' }, c)).action, 'handled');
+  const n = log.length;
+  t.mock.timers.tick(3600000);
+  assert.equal(log.length, n);
+  assert.equal(h.agent_before_settle(clock(), c), undefined);
+});
+
+test('after opting in a normal request loads the portable skill once, without replacing host instructions', async (t) => {
   const file = readFileSync(new URL('../skills/kick-it/SKILL.md', import.meta.url), 'utf8');
   const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url)));
   assert.match(file, /^---\nname: kick-it\ndescription:/);
@@ -67,9 +143,13 @@ test('a normal request loads the portable skill once, without replacing host ins
   assert.match(body, /same work/);
   assert.deepEqual(pkg.pi.skills, ['./skills']);
   const event = { prompt: order.message.content, systemPromptOptions: { sections: { existing: 'keep' } } };
-  const start = register(pi).before_agent_start;
-  start(event, { mode: 'tui' });
-  start(event, { mode: 'tui' });
+  assert.match(file, /disable-model-invocation: true/);
+  const log = [],
+    hooks = register(pi, log),
+    c = ctx(log, temp(t));
+  await hooks['kick-it']('on', c);
+  hooks.before_agent_start(event, c);
+  hooks.before_agent_start(event, c);
   assert.deepEqual(event.systemPromptOptions.sections, { existing: 'keep', 'kick-it': body });
   const original = ['keep'];
   const prepare = register(omp).before_agent_start;
@@ -155,15 +235,16 @@ test('only the requested test command and a passing result count', () => {
   assert.equal(run('node --test', 'skipping running files.').action, 'continue');
   assert.equal(run('pwd', 'pass 3').action, 'continue');
 });
-test('Pi continues before idle even when a reminder exists and preserves other queued work', (t) => {
-  const h = register(pi).agent_before_settle;
-  const c = ctx(
-    [
-      order,
-      { type: 'custom', customType: 'wakeup_scheduled', data: { id: 'a', fireAtMs: Date.now() + 60000 } },
-      unfinished,
-    ],
-    temp(t),
+test('Pi continues before idle even when a reminder exists and preserves other queued work', async (t) => {
+  const log = [],
+    hooks = register(pi, log),
+    c = ctx(log, temp(t));
+  await hooks['kick-it']('on', c);
+  const h = hooks.agent_before_settle;
+  log.push(
+    order,
+    { type: 'custom', customType: 'wakeup_scheduled', data: { id: 'a', fireAtMs: Date.now() + 60000 } },
+    unfinished,
   );
   const result = h(clock(), c);
   assert.equal(result.continue, true);
@@ -178,18 +259,11 @@ test('Pi continues before idle even when a reminder exists and preserves other q
 });
 test('Pi stops immediate retries on empty turns, and wakes once from idle without a prompt', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
-  const log = [order, unfinished],
-    hooks = {};
-  const c = ctx(log, temp(t));
-  c.isIdle = () => true;
-  pi({
-    on: (k, fn) => (hooks[k] = fn),
-    registerCommand() {},
-    sendMessage: (m, o) => {
-      assert(o.triggerTurn);
-      log.push(m);
-    },
-  });
+  const log = [],
+    hooks = register(pi, log),
+    c = ctx(log, temp(t));
+  await hooks['kick-it']('on', c);
+  log.push(order, unfinished);
   for (let i = 0; i < 2; i++) {
     const r = hooks.agent_before_settle(clock(), c);
     assert(r.continue);
