@@ -1,10 +1,10 @@
-// Stop hook for Claude Code and Codex. Input/output are JSON, no transcript writes.
+// Prompt and stop hooks for Claude Code and Codex. JSON in and out, no transcript writes.
 import { createReadStream } from 'node:fs';
 import { stat } from 'node:fs/promises';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { resolve } from 'node:path';
-import { stopReason } from './kick-it.ts';
+import { guidance, stopReason } from './kick-it.ts';
 
 const text = (content) =>
   typeof content === 'string'
@@ -174,15 +174,19 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   } else if (process.argv[3] === '--config') {
     const path = fileURLToPath(import.meta.url).replaceAll("'", "'\\''");
     const command = `node '${path}' ${host}`;
-    console.log(
-      JSON.stringify({ hooks: { Stop: [{ hooks: [{ type: 'command', command, timeout: 15 }] }] } }, null, 2),
-    );
+    const handler = [{ hooks: [{ type: 'command', command, timeout: 15 }] }];
+    console.log(JSON.stringify({ hooks: { UserPromptSubmit: handler, Stop: handler } }, null, 2));
   } else {
     try {
       let json = '';
       process.stdin.setEncoding('utf8');
       for await (const chunk of process.stdin) json += chunk;
-      console.log(JSON.stringify(await stop(host, JSON.parse(json))));
+      const input = JSON.parse(json);
+      const output =
+        input.hook_event_name === 'UserPromptSubmit'
+          ? { hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: guidance } }
+          : await stop(host, input);
+      console.log(JSON.stringify(output));
     } catch {
       console.error('kick-it: unable to review this transcript; allowing stop.');
       console.log('{}');

@@ -1,14 +1,14 @@
 {
   "name": "kick-it",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "description": "Check for unfinished work before Pi, OMP, Codex or Claude Code stops.",
   "repository": "github:panbergco/kick-it",
   "engines": { "node": ">=22.18.0" },
   "keywords": ["pi-package", "oh-my-pi", "codex", "claude-code", "stop-hook"],
-  "pi": { "extensions": ["./kick-it.ts"] },
-  "omp": { "extensions": ["./omp.ts"] },
+  "pi": { "extensions": ["./kick-it.ts"], "skills": ["./skills"] },
+  "omp": { "extensions": ["./omp.ts"], "skills": ["./skills"] },
   "peerDependencies": { "@earendil-works/pi-coding-agent": "*" },
   "peerDependenciesMeta": { "@earendil-works/pi-coding-agent": { "optional": true } },
   "scripts": { "test": "node --test test/*.test.mjs" }

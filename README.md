@@ -2,11 +2,17 @@
 
 **You already said yes. Why is the coding agent asking again?**
 
-`kick-it` checks the conversation when the agent tries to stop. If the work is still open, it can ask the **same agent** to take the next authorized step before closing the turn. You don't have to set a goal, start a loop, or remember a command first.
+Ask for the work once. The **skill** loads before the agent answers. The **stop check** looks for unfinished work and can send the same agent back to execute the next authorized step. You don't have to say “kick it”, set a goal or start a loop.
 
 ![One approval: the agent asks again, kick-it finds the original yes, and the agent writes and checks result.txt without another prompt.](docs/one-yes.svg)
 
 In the example above, a scripted model deliberately asks twice. In a real Pi session the extension requested one more turn, Pi ran its normal write and read tools, and the file contained the five requested bytes. **One yes, one write, zero idle timers.** The agent still chooses its actions. The extension cannot make a model competent or give it permissions it lacks.
+
+## Why both a skill and a hook?
+
+[SKILL.md](skills/kick-it/SKILL.md) tells the agent to recover the agreed scope, do the work and check the result. A skill installed by itself depends on the model choosing to read it. It cannot run after the model stops.
+
+The integrations below supply that same short text automatically on input. Pi and OMP use `before_agent_start`; Codex and Claude Code use `UserPromptSubmit`. A separate event checks the attempted stop. A question is still a question, and a stop is still a stop. The skill grants no permissions.
 
 ## How it works across harnesses
 
@@ -46,7 +52,7 @@ Review the source first. Use **one installation per host**. A continuation is a 
 pi install git:github.com/panbergco/kick-it
 ```
 
-Start Pi, or run `/reload` in an existing session. Look for **`kick-it`** in the status bar. `/kick-it` shows the detected requests, promises, evidence and open work. To try it for one session without installing, use `pi -e git:github.com/panbergco/kick-it`.
+This installs the skill **and** the extension. For an existing install, run `pi update git:github.com/panbergco/kick-it`. Start Pi, or run `/reload` in an existing session. Look for **`kick-it`** in the status bar. `/kick-it` shows the detected requests, promises, evidence and open work. It isn't an on switch. To try it for one session without installing, use `pi -e git:github.com/panbergco/kick-it`.
 
 Pi walks the active branch through compactions and can read same-project parent sessions. A missing or unsafe parent pauses automatic continuation. The status is reconstructed from the session log. These optional commands record a human ruling on one item:
 
@@ -76,7 +82,7 @@ Use **Node.js 22.18+** with native TypeScript support. From the checkout, print 
 node "$HOME/kick-it/stop.mjs" codex --config
 ```
 
-Merge the printed `hooks.Stop` entry into `~/.codex/hooks.json` (or `$CODEX_HOME/hooks.json`). For one trusted project use `.codex/hooks.json` instead. **Don't overwrite existing hooks.** Start Codex and review the new command under `/hooks`. It must show as active. The adapter recognizes both `item_completed` messages and older user/agent events in Codex rollout JSONL.
+Merge the printed `hooks.UserPromptSubmit` and `hooks.Stop` entries into `~/.codex/hooks.json` (or `$CODEX_HOME/hooks.json`). For one trusted project use `.codex/hooks.json` instead. **Don't overwrite existing hooks.** Start Codex and review the new command under `/hooks`. It must show as active. The adapter recognizes both `item_completed` messages and older user/agent events in Codex rollout JSONL.
 
 ### Claude Code
 
@@ -86,9 +92,11 @@ Use the same checkout and Node version. Generate the Claude Code command:
 node "$HOME/kick-it/stop.mjs" claude --config
 ```
 
-Merge `hooks.Stop` into `~/.claude/settings.json` or the project's `.claude/settings.local.json`. Restart Claude Code and check `/hooks`. The adapter follows message parents, ignores sidechains and reads tool results separately from human messages.
+Merge `hooks.UserPromptSubmit` and `hooks.Stop` into `~/.claude/settings.json` or the project's `.claude/settings.local.json`. Restart Claude Code and check `/hooks`. The adapter follows message parents, ignores sidechains and reads tool results separately from human messages.
 
-**Both command hooks:** the host supplies the transcript path and last assistant message. The hook prints a decision on stdout. Without a usable transcript, during a background task, or when `stop_hook_active` is already true, it allows the session to stop. There is no polling process. Move the checkout? Regenerate the command with the new path. To remove it, delete just that command from the host's settings.
+**Upgrading from a Stop-only install?** Update the checkout, then add just the missing `UserPromptSubmit` entry. Don't register `Stop` twice. Review the new hook in your host. Keep the `skills/` directory with the code.
+
+**At stop time:** the host supplies the transcript path and last assistant message. The hook prints a decision on stdout. Without a usable transcript, during a background task, or when `stop_hook_active` is already true, it allows the session to stop. There is no polling process. Move the checkout? Regenerate the command with the new path. To remove it, delete both kick-it entries from the host's settings.
 
 ## Privacy and permissions
 

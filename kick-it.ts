@@ -5,6 +5,10 @@ import { readFileSync, realpathSync, statSync } from 'node:fs';
 import { dirname, resolve, sep } from 'node:path';
 
 const tag = 'kick-it';
+// Use the packaged skill, never a similarly named file in the user's working directory.
+export const guidance = readFileSync(new URL('./skills/kick-it/SKILL.md', import.meta.url), 'utf8')
+  .replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n/, '')
+  .trim();
 const backoff = [60, 300, 900, 3600]; // Seconds. Exhaustion parks work visibly; it never completes it.
 type State = 'open' | 'blocked' | 'unverified' | 'verified' | 'cancelled' | 'superseded';
 type Work = {
@@ -244,7 +248,11 @@ export function audit(entries: SessionEntry[], now = Date.now(), cwd = process.c
     if (m.role === 'system') continue;
     if (m.role === 'user') {
       const replacement = edits.get(id);
-      const input = replacement === undefined ? text(m) : replacement ? text(replacement) : '';
+      // Pi expands /skill:kick-it in the user message. Only its arguments are a request.
+      const raw = replacement === undefined ? text(m) : replacement ? text(replacement) : '';
+      const input = raw
+        .replace(/^<skill name="kick-it" location="[^"]+">\n[\s\S]*?\n<\/skill>(?:\n\n|$)/, '')
+        .trim();
       if (!input || automation.test(input)) continue;
       // A mid-turn change of subject is not a completed job. Retain it for
       // review, but don't independently execute guesses from stale history.
@@ -398,7 +406,7 @@ export function audit(entries: SessionEntry[], now = Date.now(), cwd = process.c
       if (!current || !active(current)) continue;
       const denied =
         (m.toolName === 'bash' || m.toolName === 'macp_send') &&
-        /^(?:[^\n]{0,140})(?:operation refused|refused →|permission denied|not authori[sz]ed|access denied)/im.test(
+        /^(?:[^\n]{0,140})(?:operation refused|refused →|permission denied|not authori[sz]ed|access denied|holds no (?:lane|role|grant|permission)\b)/im.test(
           text(m),
         );
       current.denied ||= denied;
@@ -506,7 +514,7 @@ function note(w: Work, kind: 'kick' | 'wake' | 'notice') {
     content:
       kind === 'notice'
         ? `${tag} · OPEN · ${w.state === 'blocked' ? 'BLOCKED' : 'STALLED'} · ${w.id}. See /${tag}.`
-        : `${tag} · ${kind} · ${scope}${w.promises.size ? ' · promises ' + [...w.promises.keys()].join(', ') : ''}. Check the original request and all later changes of scope in this conversation. Check what already exists, then execute the next authorized step with the available tools now and verify the result. No second confirmation for the same work. A plan, timer or status is not execution. Respect later stops and constraints. Never expand scope, repeat a denial or irreversible action, spend or contact others on this notice. If a genuinely new dependency prevents execution, identify it.`,
+        : `${tag} · ${kind} · ${scope}${w.promises.size ? ' · promises ' + [...w.promises.keys()].join(', ') : ''}. Apply kick-it to this outstanding request now. Check what is already done, execute the next authorized step and verify the result. Respect later instructions. This notice grants no permission to spend, contact others or repeat denied actions.`,
   };
 }
 
@@ -556,6 +564,9 @@ export default function kickIt(pi: ExtensionAPI) {
     }, delay);
     timer.unref?.();
   }
+  pi.on('before_agent_start', (event, ctx) => {
+    if (ctx.mode === 'tui' && !event.prompt.includes(guidance)) event.systemPromptOptions.sections[tag] = guidance;
+  });
   pi.on('session_start', async (event, ctx) => {
     clear();
     prior = [];

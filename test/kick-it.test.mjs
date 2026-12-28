@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
@@ -59,6 +59,34 @@ const ctx = (branch, cwd) => ({
 });
 const clock = () => ({ entries: [], outcome: 'completed', context: { pendingMessages: [] } });
 
+test('a normal request loads the portable skill once, without replacing host instructions', () => {
+  const file = readFileSync(new URL('../skills/kick-it/SKILL.md', import.meta.url), 'utf8');
+  const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url)));
+  assert.match(file, /^---\nname: kick-it\ndescription:/);
+  const body = file.split('---\n').at(-1).trim();
+  assert.match(body, /same work/);
+  assert.deepEqual(pkg.pi.skills, ['./skills']);
+  const event = { prompt: order.message.content, systemPromptOptions: { sections: { existing: 'keep' } } };
+  const start = register(pi).before_agent_start;
+  start(event, { mode: 'tui' });
+  start(event, { mode: 'tui' });
+  assert.deepEqual(event.systemPromptOptions.sections, { existing: 'keep', 'kick-it': body });
+  const original = ['keep'];
+  const prepare = register(omp).before_agent_start;
+  const prompt = prepare({ prompt: order.message.content, systemPrompt: original }).systemPrompt;
+  assert.deepEqual(prompt, ['keep', body]);
+  assert.equal(prepare({ prompt: order.message.content, systemPrompt: prompt }), undefined);
+  assert.deepEqual(original, ['keep']);
+});
+
+test('Pi skill markup is guidance, not a separate instruction or a substitute for approval', () => {
+  const skill = '<skill name="kick-it" location="skills/kick-it/SKILL.md">\nRun the approved work.\n</skill>';
+  assert.equal(audit([user('s', skill), repeat]).all.length, 0);
+  const s = audit([offer, user('s', skill + '\n\nyes'), repeat]);
+  assert.equal(s.target.proposalId, 'proposal');
+  assert.equal(s.action, 'continue');
+});
+
 test('one yes is bound to one proposal; current file bytes, not a claim, settle it', (t) => {
   const dir = temp(t);
   const check = () => audit(example, Date.now(), dir);
@@ -93,6 +121,8 @@ test('permission denial stays blocked; cancellation and handoff are not proof', 
   const denied = audit([order, tool('a', 'bash', 'permission denied', true), repeat]);
   assert.equal(denied.target.state, 'blocked');
   assert.equal(denied.candidate, undefined);
+  const missing = audit([order, tool('b', 'bash', 'This session holds no role for this assignment.'), unfinished]);
+  assert.equal(missing.action, 'restricted');
   const cancelled = audit([order, unfinished, user('end', 'Cancel it'), reply('a', 'Stopped.')]);
   assert.equal(cancelled.all[0].state, 'cancelled');
   assert.equal(cancelled.action, undefined);
@@ -202,6 +232,23 @@ for (const [host, rows] of [
   ['claude', claudeRows],
   ['codex', codexRows],
 ]) {
+  test(`${host}: generated config loads the skill on the first request, before a transcript exists`, () => {
+    const cli = fileURLToPath(new URL('../stop.mjs', import.meta.url));
+    const { hooks } = JSON.parse(
+      spawnSync(process.execPath, [cli, host, '--config'], { encoding: 'utf8' }).stdout,
+    );
+    assert.deepEqual(Object.keys(hooks).sort(), ['Stop', 'UserPromptSubmit']);
+    assert.equal(hooks.UserPromptSubmit[0].hooks[0].command, hooks.Stop[0].hooks[0].command);
+    const input = JSON.stringify({ hook_event_name: 'UserPromptSubmit', prompt: 'Please prepare the invoices' });
+    const out = JSON.parse(spawnSync(process.execPath, [cli, host], { input, encoding: 'utf8' }).stdout);
+    assert.equal(out.hookSpecificOutput.hookEventName, 'UserPromptSubmit');
+    const body = readFileSync(new URL('../skills/kick-it/SKILL.md', import.meta.url), 'utf8')
+      .split('---\n')
+      .at(-1)
+      .trim();
+    assert.equal(out.hookSpecificOutput.additionalContext, body);
+    assert.equal(out.decision, undefined);
+  });
   test(`${host}: executable Stop hook picks up a lagging transcript and blocks exactly once`, (t) => {
     const data = fixture(t, rows.slice(0, -1));
     const invoke = (input) => {
