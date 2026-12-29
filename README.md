@@ -82,7 +82,9 @@ Pi walks the active branch through compactions and can read same-project parent 
 /kick-it superseded ID
 ```
 
-Two consecutive follow-ups without a new edit to a named target pause immediate retries. New edits can extend the run, up to eight immediate follow-ups. If work remains eligible, Pi can wake from idle after 1, 5, 15 and 60 minutes. This budget is shared across tasks; exhaustion does not mark anything done. Closing Pi stops its timers. Loading the session again rebuilds the review; kick-it never launches a new process to resurrect a closed agent.
+A concrete action under **Next** can flag unfinished work on an existing assignment. It does not authorize new work. Two follow-ups without progress pause immediate retries. A distinct successful edit with a reported diff counts even if the request didn't name the file, as does a new successful edit or write to a named target. Polling and repeated identical edits don't reset the delay.
+
+Pi shows the next wake time on the local clock, also available via `/kick-it`. Idle waits increase from 1 to 5, 15 and 60 minutes without progress. Progress resets the delay to 1 minute, not the safety limits: immediate retries stop after eight interventions on the request, and at most four idle wakes are shared across tasks until a new instruction. Exhaustion does not mark anything done. Closing Pi stops its timers. Loading the session again rebuilds the review; kick-it never launches a new process to resurrect a closed agent.
 
 ### Oh My Pi (OMP)
 

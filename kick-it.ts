@@ -27,6 +27,7 @@ type Work = {
   kicks: number;
   dry: number;
   wakes: number;
+  idleStreak: number;
   notice: boolean;
   parked: boolean;
 };
@@ -86,6 +87,13 @@ function commitment(reply: string) {
     const offered = line.match(promise)?.[0];
     if (offered) return offered;
   }
+}
+// A concrete next step is evidence about an existing assignment, never a new order.
+function remainingStep(reply: string) {
+  const step = reply.match(
+    /^[^\p{L}\p{N}\n]*(?:what['’]s )?next(?: steps?)?[ \t*]*[:\n]\s*(?:[-*]|\d+[.)])?\s*((?:correct|fix|implement|repair|finish|resolve|rerun|continue|complete|verify|rebuild|repeat|run)\b[^\n]*)/imu,
+  )?.[1];
+  return !!step && !/\?|\b(?:optional|if|once|unless|approval|approved|permission|yourself|you)\b/i.test(step);
 }
 const unfinished =
   /\b(?:still (?:idle|stalled|broken|failing|blocked|pending|not|fail)|not (?:yet |been )?(?:fixed|finished|complete|done|deployed|delivered|installed|implemented|resolved|verified|published)|(?:\d+|checks?|tests?) (?:still )?fail(?:ed|ing)?|unresolved|unfinished|incomplete|outstanding|remain(?:s)? (?:idle|blocked|unfinished|stalled|open)|(?:does|did) not (?:fix|finish|work)|no (?:additional |further )?monitoring scheduled)\b/i;
@@ -170,7 +178,7 @@ export function audit(entries: SessionEntry[], now = Date.now(), cwd = process.c
   let automaticWakes = 0;
   const actionable = new Set<string>();
   const testReceipts = new Map<string, Work>();
-  const changes = new Map<string, string>(),
+  const changes = new Map<string, { key: string; named: boolean }>(),
     seenChanges = new Set<string>();
   const edits = new Map(
     entries.flatMap((e) => (e.type === 'context_edit' ? [[e.targetId, e.replacement] as const] : [])),
@@ -198,6 +206,7 @@ export function audit(entries: SessionEntry[], now = Date.now(), cwd = process.c
       kicks: 0,
       dry: 0,
       wakes: 0,
+      idleStreak: 0,
       notice: false,
       parked: false,
     };
@@ -242,6 +251,7 @@ export function audit(entries: SessionEntry[], now = Date.now(), cwd = process.c
       }
       if (d.kind === 'wake') {
         current.wakes++;
+        current.idleStreak++;
         automaticWakes++;
       }
       current.kicks++;
@@ -323,7 +333,7 @@ export function audit(entries: SessionEntry[], now = Date.now(), cwd = process.c
       if (previous && /^(?:instead|replace that|scratch that)[,: ]/i.test(input)) previous.state = 'superseded';
       current = renew && previous ? previous : open(id, accepted ?? input);
       if (accepted) current.proposalId = proposalId;
-      current.kicks = current.dry = current.wakes = current.checks = 0;
+      current.kicks = current.dry = current.wakes = current.idleStreak = current.checks = 0;
       current.notice = current.parked = false;
       current.pending = true;
       if (renew) {
@@ -359,7 +369,10 @@ export function audit(entries: SessionEntry[], now = Date.now(), cwd = process.c
             if (p.name === 'bash') calls.set(p.id, String(p.arguments.command));
             if ((p.name === 'write' || p.name === 'edit') && current && typeof p.arguments.path === 'string') {
               const path = p.arguments.path;
-              if (path && current.ask.includes(path)) changes.set(p.id, JSON.stringify(p.arguments));
+              if (path) changes.set(p.id, {
+                key: JSON.stringify([current.id, p.name, p.arguments]),
+                named: current.ask.includes(path),
+              });
             }
           }
       if (!current || !active(current) || !ended) continue;
@@ -384,7 +397,7 @@ export function audit(entries: SessionEntry[], now = Date.now(), cwd = process.c
           ? 'asked for confirmation again'
           : requestedTest(current.ask)
             ? 'requested test has no passing result'
-            : unfinished.test(reply)
+            : unfinished.test(reply) || remainingStep(reply)
               ? 'reply reports unfinished work'
               : promised
                 ? 'commitment still open'
@@ -434,9 +447,13 @@ export function audit(entries: SessionEntry[], now = Date.now(), cwd = process.c
       if (m.isError) current.failed.add(check);
       else current.failed.delete(check);
       const change = changes.get(m.toolCallId);
-      if (change && !m.isError && !denied && !seenChanges.has(change)) {
-        seenChanges.add(change);
-        current.dry = 0;
+      if (change && !m.isError && !denied && !seenChanges.has(change.key)) {
+        const diff = (m.details as { diff?: string } | undefined)?.diff;
+        // A new patch can advance a broad request. Polls and duplicate edits cannot.
+        if (change.named || (m.toolName === 'edit' && typeof diff === 'string' && diff.trim())) {
+          seenChanges.add(change.key);
+          current.dry = current.idleStreak = 0;
+        }
       }
       if (
         cmd &&
@@ -463,12 +480,11 @@ export function audit(entries: SessionEntry[], now = Date.now(), cwd = process.c
   // Never replay old free-form orders on installation. After a side question the
   // interrupted job, not the question, is eligible for an independent wake.
   const due = outstanding.filter((w) => !w.parked && actionable.has(w.id) && w.state !== 'blocked');
-  // Share a single backoff across jobs. One noisy task must not starve older ones.
+  // Share the hard budget across jobs, not the penalty for an idle streak.
   const candidate =
     paused || automaticWakes >= backoff.length ? undefined : due.sort((a, b) => b.wakes - a.wakes).at(-1);
   const scheduled = [...timers.values()].some((t) => t > now);
-  // Two empty turns pause immediate retries. Actual changes to a named target
-  // earn another step, but even a misbehaving model cannot spin forever.
+  // Progress resets the dry streak, never the total intervention count.
   const eligible = target && ended && !paused && !side && current === target && !target.parked;
   const action = !eligible
     ? undefined
@@ -538,10 +554,12 @@ export default function kickIt(pi: ExtensionAPI) {
   let enabled = false;
   let prior: SessionEntry[] = [],
     timer: ReturnType<typeof setTimeout> | undefined,
+    wakePlan = '',
     incomplete = false;
   const clear = () => {
     clearTimeout(timer);
     timer = undefined;
+    wakePlan = '';
   };
   function status(ctx: ExtensionContext) {
     const s = audit([...prior, ...ctx.sessionManager.getBranch()], Date.now(), ctx.cwd);
@@ -582,8 +600,11 @@ export default function kickIt(pi: ExtensionAPI) {
     clear();
     const w = s.candidate;
     if (incomplete || !s.ended || s.paused || !w) return;
-    const delay = backoff[s.automaticWakes] * 1000;
+    const delay = backoff[Math.min(w.idleStreak, s.automaticWakes)] * 1000;
+    const at = new Date(Date.now() + delay).toTimeString().slice(0, 8);
+    wakePlan = `wake ${w.id} at ${at}`;
     timer = setTimeout(() => {
+      clear();
       try {
         if (!enabled) return;
         const next = status(ctx);
@@ -598,7 +619,7 @@ export default function kickIt(pi: ExtensionAPI) {
       }
     }, delay);
     timer.unref?.();
-    return `wake ${w.id} in ${delay / 60000} min`;
+    return `${wakePlan} · in ${delay / 60000} min`;
   }
   function reset() {
     clear();
@@ -721,6 +742,7 @@ export default function kickIt(pi: ExtensionAPI) {
       ctx.ui.notify(
         [
           `${tag}: on · ${s.human} human turns · ${s.compactions} compactions · ${s.outstanding.filter((w) => !w.parked).length} outstanding · ${s.outstanding.filter((w) => w.parked).length} parked`,
+          ...(wakePlan ? [wakePlan] : []),
           ...lines,
         ].join('\n'),
         'info',

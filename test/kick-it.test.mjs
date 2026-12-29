@@ -356,6 +356,63 @@ test('Pi stops immediate retries on empty turns, and wakes once from idle withou
   assert.equal(log.at(-1).details.kind, 'wake');
   hooks.session_shutdown();
 });
+const nextStep = reply('plan', 'The totals disagree.\n\n## Next\n\nCorrect the rounding and repeat the check.');
+function change(id, value, isError = false) {
+  const args = { path: 'math.ts', edits: [{ oldText: 'x', newText: value }] };
+  const call = { type: 'toolCall', id, name: 'edit', arguments: args };
+  const result = tool(id, 'edit', 'edited', isError);
+  result.message.details = { diff: `-x\n+${value}` };
+  return [{ type: 'message', message: { role: 'assistant', stopReason: 'toolUse', content: [call] } }, result];
+}
+
+test('an explicit remaining step continues through fresh edits without naming files in the request', async (t) => {
+  const log = [], h = register(pi, log), c = ctx(log, temp(t));
+  await h['kick-it']('on', c);
+  log.push(order, unfinished);
+  for (let i = 0; i < 8; i++) {
+    const result = h.agent_before_settle(clock(), c);
+    assert.equal(result?.continue, true, `attempt ${i + 1}`);
+    log.push(...result.entries, ...change(`edit${i}`, String(i)), nextStep);
+  }
+  assert.equal(audit(log).action, 'stalled', 'edits cannot extend the hard cap');
+  for (const text of ['Done. Next time, run a sample.', 'Next steps (optional)\nRun a demo.', 'NEXT\nIf approved, fix the tax.', 'Done.\nNEXT\nRun the optional demo.']) {
+    assert.equal(audit([order, ...change('a', '1'), reply('r', text)]).action, undefined);
+  }
+  assert.equal(audit([question, nextStep]).candidate, undefined);
+  assert.equal(audit([order, user('stop', 'Stop'), nextStep]).candidate, undefined);
+});
+
+test('only new successful edits reset idle delay; the overall wake budget and visible clock survive replay', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: new Date(2030, 0, 1, 8, 30).getTime() });
+  const log = [], h = register(pi, log), c = ctx(log, temp(t)), reports = [];
+  c.ui.notify = text => reports.push(text);
+  await h['kick-it']('on', c);
+  const kick = { type: 'custom_message', customType: 'kick-it', details: { id: 'task', kind: 'kick' } };
+  log.push(order, unfinished, kick, unfinished, kick, unfinished);
+  function wake(minutes) {
+    h.agent_settled({}, c);
+    const n = log.length;
+    t.mock.timers.tick(minutes * 60000 - 1);
+    assert.equal(log.length, n);
+    t.mock.timers.tick(1);
+    assert.equal(log.at(-1).details.kind, 'wake');
+  }
+  wake(1);
+  assert.match(reports.at(-1), /08:31:00/);
+  log.push(...change('a', '1'), ...change('b', '1'), unfinished);
+  assert.equal(h.agent_before_settle(clock(), c).continue, true);
+  log.push(kick, ...change('c', '1'), unfinished, kick, ...change('d', '2', true), unfinished);
+  assert.equal(audit(log).action, 'stalled');
+  wake(1);
+  log.push(tool('read', 'bash', 'status'), unfinished);
+  wake(5);
+  log.push(...change('new', '3'), unfinished, kick, unfinished, kick, unfinished);
+  wake(1);
+  log.push(unfinished);
+  assert.equal(audit(log).candidate, undefined);
+  h.session_shutdown();
+});
+
 test('OMP requests one continuation and honors an abort or existing continuation', (t) => {
   const h = register(omp).session_stop,
     c = ctx(example, temp(t));
